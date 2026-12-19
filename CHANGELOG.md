@@ -18,6 +18,37 @@ Deux pistes indépendantes :
 
 ## Pi (récepteur / façade radio)
 
+### [0.16.0] — 2026-12-20
+
+**L'API locale parle `ref`, n'empile plus les courbes, et le boîtier n'annonce que son IPv4.**
+Release [`#66`](https://github.com/xdegenne/ben-firmware/issues/66), chantier
+[`ben-docs#3`](https://github.com/xdegenne/ben-docs/issues/3).
+
+- **[`#34`](https://github.com/xdegenne/ben-firmware/issues/34)** — `/pdls` expose la `ref` du
+  compteur et toutes les routes acceptent `?ref=` : l'app désigne un compteur comme au cloud.
+  `pdl_index` reste accepté et rendu — les apps publiées n'envoient que lui.
+- **[`#63`](https://github.com/xdegenne/ben-firmware/issues/63)** — une seule route lourde
+  calcule à la fois ; une requête remplacée par une plus récente du même client, sur le même
+  compteur, répond `409 superseded` ; un client parti interrompt sa requête SQLite. Le verrou
+  couvre le calcul, **jamais l'écriture de la réponse**. Mesuré : 5 courbes 2 j comme une app
+  1.7.0, **28 s → 9,6 s**, `/ping` à 18 ms pendant la rafale.
+- **[`#62`](https://github.com/xdegenne/ben-firmware/issues/62)** — avahi ne publie plus l'AAAA :
+  Android ne voyait pas un boîtier ayant une IPv6 (le plugin ne transmet qu'une adresse, l'app
+  ne garde que l'IPv4). Corrige aussi les apps déjà publiées.
+
+#### 🚨 Ce que le préflight ne fait pas, exprès
+
+Le banc des courbes abandonnées **ne tourne pas** sur le boîtier : ses délais sont ceux d'une
+machine de développement, et deux de ses sept cas dépassent sur un Pi Zero chargé **sans aucun
+défaut**. Il tourne en CI ; le préflight vérifie les trois règles sur l'arbre syntaxique.
+
+#### Avahi sans boucle de rejeu
+
+La conf est éprouvée sur une **copie** avant d'être posée (une clé sous le mauvais groupe est
+fatale à avahi 0.8). Si le démon la refuse quand même, l'originale est remise et l'update
+**continue** : échouer la rejouerait à chaque tick et redémarrerait l'API toutes les 10 min.
+Originale gardée dans `/var/backups/ben/avahi-daemon.conf.avant-0.16.0`.
+
 ### [0.15.0] — 2026-10-17
 
 **Le récepteur consomme le bit TRIPHASÉ** — la moitié manquante de
