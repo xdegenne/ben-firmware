@@ -186,6 +186,13 @@ paths:
                   type: object
                   properties:
                     pdl_index: { type: integer, description: Index local du PDL. Le 1er vaut toujours 0 }
+                    ref:
+                      type: string
+                      nullable: true
+                      description: >-
+                        Référence du compteur au cloud (#34) — ce que l'app GARDE pour le
+                        désigner, ici comme au cloud. `null` tant que le boîtier n'a pas
+                        déclaré le compteur (juste après un déballage, avant la 1re trame).
                     adco:
                       type: string
                       description: >-
@@ -198,7 +205,7 @@ paths:
                     last_ts:   { type: integer, description: Epoch (s) de la dernière mesure }
                     points:    { type: integer, description: Nb de mesures stockées }
                 example:
-                  - { pdl_index: 0, adco: "021728000000", first_ts: 1750000000, last_ts: 1753617400, points: 421337 }
+                  - { pdl_index: 0, ref: "3f2c…", adco: "021728000000", first_ts: 1750000000, last_ts: 1753617400, points: 421337 }
         "503": { $ref: "#/components/responses/DbUnavailable" }
 
   /live:
@@ -225,6 +232,7 @@ paths:
         `pdl_index` explicitement.
       parameters:
         - $ref: "#/components/parameters/PdlIndexOptional"
+        - $ref: "#/components/parameters/Ref"
       responses:
         "200":
           description: Tableau de mesures live enrichies (une par PDL)
@@ -260,6 +268,7 @@ paths:
         app pas à jour. Les apps récentes préfèrent `/curve` (résolution pilotée) ou `/chart`.
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
         - name: limit
@@ -299,6 +308,7 @@ paths:
         appliqué PAR L'APP par-dessus.
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
         - $ref: "#/components/parameters/Buckets"
@@ -325,6 +335,7 @@ paths:
         l'app le détecte via `source` ≠ `raw`.
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
         - $ref: "#/components/parameters/Buckets"
@@ -364,6 +375,7 @@ paths:
         (`Σ wh_r × prix_r`).
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
       responses:
@@ -407,6 +419,7 @@ paths:
         `contract` = NGTF (calendrier tarifaire fournisseur).
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
       description: |
         Chaque registre porte aussi `tempo_color` (≥ 0.9.7). Sans elle, « heures
         pleines — 340 kWh » est inexploitable en Tempo, où trois registres HP
@@ -441,6 +454,7 @@ paths:
       description: Séries `rssi`/`snr` par PDL — pertinent seulement pour les modèles pi0-lora.
       parameters:
         - $ref: "#/components/parameters/PdlIndexRequired"
+        - $ref: "#/components/parameters/Ref"
         - $ref: "#/components/parameters/Since"
         - name: limit
           in: query
@@ -536,9 +550,23 @@ components:
     PdlIndexRequired:
       name: pdl_index
       in: query
-      required: true
+      required: false
       schema: { type: integer }
-      description: PDL ciblé (obligatoire — 400 `pdl_index_required` sinon)
+      description: >-
+        PDL ciblé par son index LOCAL — accepté pendant la transition, pour les apps
+        déjà publiées. **L'un ou l'autre** : `ref` OU `pdl_index` est exigé
+        (400 `pdl_index_required` si aucun des deux) ; `ref` l'emporte.
+    Ref:
+      name: ref
+      in: query
+      required: false
+      schema: { type: string }
+      description: >-
+        ⭐ La façon dont l'app DÉSIGNE un compteur (#34) : la référence rendue par le
+        cloud, seul terme commun entre l'app, le boîtier et le cloud — la même que dans
+        `/v1/linkys/{ref}/…`. Prioritaire sur `pdl_index`. **Jamais portée par ce boîtier →
+        404 `unknown_linky`**, jamais le PDL 0. ⓘ La ref d'un compteur REMPLACÉ
+        répond encore, avec ses mesures anciennes — comme au cloud.
     Since:
       name: since
       in: query

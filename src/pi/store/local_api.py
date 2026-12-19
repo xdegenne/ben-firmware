@@ -14,7 +14,7 @@ Endpoints :
       → {"deviceId","model","softwareVersion","db":true,
          "last_tic_ts":<ts dernière trame TIC ou null>,"now":...}
   GET /pdls
-      → [{"pdl_index":0,"adco":"0217...","first_ts":...,"last_ts":...,"points":N}, ...]
+      → [{"pdl_index":0,"ref":"…"|null,"adco":"0217...","first_ts":...,"last_ts":...,"points":N}, ...]
         `adco` identifie le COMPTEUR ("" tant qu'aucun ADCO n'est lié).
   GET /live[?pdl_index=N]
       → dernière mesure (≤ ~30 s) par PDL (ou pour un PDL donné)
@@ -305,6 +305,46 @@ def _int(qs, key, default=None):
         return int(qs[key][0])
     except (KeyError, ValueError, IndexError):
         return default
+
+
+def _pdl_demande(qs, defaut=None):
+    """Le compteur visé par une requête : `(pdl_index, None)` ou `(None, (corps, statut))`.
+
+    ⭐ `?ref=` est la façon dont l'app DÉSIGNE un compteur (ben-firmware#34) : la `ref`
+       est le seul terme commun entre l'app, le boîtier et le cloud, et l'app pose la
+       même question aux deux — `/curve?ref=X` ici, `/v1/linkys/X/curve` au cloud.
+       `pdl_index` reste l'adresse INTERNE ; il est encore accepté en paramètre pendant
+       la transition, parce que les apps déjà publiées n'envoient que lui.
+
+    ⚠️ Une `ref` que ce boîtier n'a JAMAIS portée rend 404, pas le compteur 0 :
+       une app qui la présente (boîtier reprovisionné, mauvais boîtier) doit
+       l'apprendre, et non lire en silence les mesures d'un autre compteur.
+
+    ⓘ Une `ref` d'un compteur REMPLACÉ, elle, répond : ses mesures restent les
+       siennes, simplement anciennes — comme au cloud, qui sert lui aussi
+       l'historique d'un ancien compteur. Dire « ce compteur a été remplacé »
+       est l'écran de ben-docs#5, pas un code d'erreur ici.
+    """
+    ref = (qs.get("ref") or [""])[0].strip() if qs else ""
+    if ref:
+        with db.connect(read_only=True) as conn:
+            try:
+                r = conn.execute("SELECT pdl_index FROM pdl WHERE ref = ?", (ref,)).fetchone()
+            except sqlite3.OperationalError as e:
+                # ⚠️ SEULE la colonne absente (base antérieure à la `ref`) vaut
+                #    « inconnue ». Une base VERROUILLÉE ou une erreur d'E/S doit
+                #    remonter (→ 503 rejouable) : la changer en 404 dirait à l'app
+                #    que sa `ref` est périmée alors que le compteur est sain.
+                if "no such column" not in str(e):
+                    raise
+                r = None
+        if r is None:
+            return None, ({"error": "unknown_linky"}, 404)
+        return r[0], None
+    pdl = _int(qs, "pdl_index", defaut)
+    if pdl is None:
+        return None, ({"error": "pdl_index_required"}, 400)
+    return pdl, None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1200,6 +1240,10 @@ class Handler(BaseHTTPRequestHandler):
                 adcos = {r[0]: r[1] for r in conn.execute("SELECT pdl_index, adco FROM pdl")}
             except sqlite3.OperationalError:
                 pdls, adcos = [], {}          # base antérieure à 0.9.6, lecture seule
+            try:
+                refs = db.known_refs(conn)    # ⭐ la `ref` : ce que l'app garde (#34)
+            except sqlite3.OperationalError:
+                refs = {}                     # base antérieure à la colonne `ref`
             if not pdls:
                 pdls = [r[0] for r in conn.execute("SELECT pdl_index FROM level_profile")]
             if not pdls:
@@ -1218,7 +1262,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue                  # PDL déclaré, aucune mesure encore
                 n = conn.execute("SELECT COUNT(*) FROM measurements WHERE pdl_index=?",
                                  (pdl,)).fetchone()[0] if compter else None
-                rows.append({"pdl_index": pdl, "adco": adcos.get(pdl, ""),
+                rows.append({"pdl_index": pdl, "ref": refs.get(pdl), "adco": adcos.get(pdl, ""),
                              "first_ts": mn, "last_ts": mx, "points": n})
         self._send(rows)
 
@@ -1228,9 +1272,9 @@ class Handler(BaseHTTPRequestHandler):
         # AVEUGLE et balaye toute la table. Mesuré sur ben-0001 (3,1 M lignes) :
         # dernier point 114 s sans filtre contre 0,01 s avec.
         # L'app envoie `pdl_index` ; à défaut on prend 0 (tout le parc n'a qu'un PDL).
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            pdl = 0
+        pdl, refus = _pdl_demande(qs, defaut=0)
+        if refus:
+            return self._send(*refus)
         with db.connect(read_only=True) as conn:
             rows = _rows(
                 conn,
@@ -1314,9 +1358,9 @@ class Handler(BaseHTTPRequestHandler):
                                       "X-Ben-Last-Event-Severity": ev_sev})
 
     def _measurements(self, qs):
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1354,9 +1398,9 @@ class Handler(BaseHTTPRequestHandler):
         pilote la résolution (`buckets` = largeur de son viewport) ; le firmware
         agrège (min/max/avg, pics préservés). Le lissage anti-Hawthorne est
         appliqué PAR L'APP par-dessus (présentation pure, volet D)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1379,9 +1423,9 @@ class Handler(BaseHTTPRequestHandler):
         (un scan brut sur 7j/30j écroulerait le Pi — c'est justement ce que le rollup évite).
         Au-delà, `raw` est silencieusement ignoré (arbitrage normal → rollup) ; l'app le voit
         via `source` ≠ `raw`. Cf. docs/rollup-par-index.md §5/§6."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1417,9 +1461,9 @@ class Handler(BaseHTTPRequestHandler):
         """Conso par registre sur [since, until] — carry-forward server-side
         (cf. db.consumption). Contrat commun Pi/cloud ; l'app appelle en débounce
         au repos du pan/zoom et applique le prix (Σ wh × prix)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1432,9 +1476,9 @@ class Handler(BaseHTTPRequestHandler):
     def _registers(self, qs):
         """Registres tarifaires d'un PDL (libellé résolu server-side + dernier index).
         Sert la carte réglages de l'app — un registre par tarif (Base / HC / HP…)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         with db.connect(read_only=True) as conn:
             regs = db.registers(conn, pdl)
             contract = db.get_ngtf(conn, pdl)   # NGTF = le contrat (calendrier fournisseur)
@@ -1453,9 +1497,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(db.get_events(conn, limit=limit, since_ts=since))
 
     def _lora_link(self, qs):
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         limit = min(_int(qs, "limit", MAX_LIMIT) or MAX_LIMIT, MAX_LIMIT)
