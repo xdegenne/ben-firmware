@@ -20,17 +20,23 @@ CONF="${1:-/etc/avahi/avahi-daemon.conf}"
 
 avant=$(sha256sum "$CONF")
 
-# Une clé peut être commentée (#use-ipv6=yes), active, ou absente : dans les
-# trois cas on la pose sous [server], où avahi la lit.
+# Une clé peut être commentée (#use-ipv6=yes), active, ou absente.
+# 🚨 Absente, elle s'ajoute sous SON groupe : `use-ipv6` sous [server],
+#    `publish-aaaa-on-ipv4` sous [publish]. Une clé dans le mauvais groupe est
+#    FATALE — « Invalid configuration key … in group "server" », le démon ne
+#    démarre plus, et le boîtier disparaît du mDNS sur Android ET iOS : l'inverse
+#    du but (revue de #64, vérifié sur avahi-daemon 0.8). Groupe absent : créé.
 poser() {
-  local cle="$1" valeur="$2"
+  local cle="$1" valeur="$2" groupe="$3"
   if grep -qE "^[#[:space:]]*${cle}[[:space:]]*=" "$CONF"; then
     sed -i -E "s/^[#[:space:]]*${cle}[[:space:]]*=.*/${cle}=${valeur}/" "$CONF"
+  elif grep -qE "^\[${groupe}\]" "$CONF"; then
+    sed -i -E "/^\[${groupe}\]/a ${cle}=${valeur}" "$CONF"
   else
-    sed -i -E "/^\[server\]/a ${cle}=${valeur}" "$CONF"
+    printf '\n[%s]\n%s=%s\n' "$groupe" "$cle" "$valeur" >> "$CONF"
   fi
 }
-poser use-ipv6 no
-poser publish-aaaa-on-ipv4 no
+poser use-ipv6 no server
+poser publish-aaaa-on-ipv4 no publish
 
 if [ "$(sha256sum "$CONF")" = "$avant" ]; then echo "inchangé"; else echo "changé"; fi
