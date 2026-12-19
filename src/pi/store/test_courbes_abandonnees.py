@@ -53,13 +53,14 @@ class Banc(local_api.Handler):
 
     def _calcul(self, qs, nom):
         n = int(qs.get("n", ["1000"])[0])
+        taille = int(qs.get("taille", ["0"])[0])
         with SUIVI["verrou"]:
             SUIVI["en_cours"] += 1
             SUIVI["max_simultanes"] = max(SUIVI["max_simultanes"], SUIVI["en_cours"])
         try:
             with self._connexion_surveillee() as conn:
                 v = conn.execute(_LENT, (n,)).fetchone()[0]
-            self._send({"route": nom, "n": v})
+            self._send({"route": nom, "n": v, "lest": "x" * taille})
         finally:
             with SUIVI["verrou"]:
                 SUIVI["en_cours"] -= 1
@@ -70,10 +71,10 @@ class Banc(local_api.Handler):
     def _consumption(self, qs):
         return self._calcul(qs, "consumption")
 
-    def _lourde(self, path, faire):
+    def _lourde(self, path, qs, faire):
         debut = time.monotonic()
         try:
-            return super()._lourde(path, faire)
+            return super()._lourde(path, qs, faire)
         finally:
             with SUIVI["verrou"]:
                 SUIVI["fins"].append((path, time.monotonic() - debut))
@@ -202,6 +203,44 @@ def ping_reste_vif_pendant_un_calcul_lourd():
 
 
 @cas
+def un_client_qui_ne_lit_plus_ne_bloque_pas_les_autres():
+    """Revue de #65 : le verrou couvrait l'ÉCRITURE de la réponse. Un client
+    qui cesse de lire une grosse réponse (téléphone sorti du WiFi) tenait le
+    verrou, et toutes les routes lourdes de tous les clients attendaient."""
+    srv, vrai = serveur()
+    try:
+        port = srv.server_address[1]
+        muet = socket.create_connection(("127.0.0.1", port))
+        muet.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        # 64 Mo : bien plus que les tampons d'envoi et de réception réunis.
+        muet.sendall(b"GET /curve?pdl_index=0&n=10&taille=67108864 HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(1.5)                       # le serveur est coincé dans l'écriture
+        t0 = time.monotonic()
+        statut, corps = get(port, "/consumption?pdl_index=0&n=1000", timeout=10)
+        assert statut == 200 and corps["n"] == 1000, (statut, corps)
+        assert time.monotonic() - t0 < 3, "la route lourde a attendu un client muet"
+        muet.close()
+    finally:
+        arreter(srv, vrai)
+
+
+@cas
+def deux_compteurs_ne_se_remplacent_pas():
+    """Revue de #65 : la clé ignorait le compteur — /measurements du pdl 0 et
+    du pdl 1, demandés ensemble par Home Assistant, se « remplaçaient »."""
+    srv, vrai = serveur()
+    try:
+        port = srv.server_address[1]
+        t1, r1 = en_fond(port, "/curve?pdl_index=0&n=3000000")
+        assert attendre(lambda: SUIVI["en_cours"] == 1)
+        statut, _ = get(port, "/curve?pdl_index=1&n=1000")
+        t1.join(60)
+        assert statut == 200 and r1["rep"][0] == 200, (statut, r1)
+    finally:
+        arreter(srv, vrai)
+
+
+@cas
 def client_parti_en_clair():
     a, b = socket.socketpair()
     try:
@@ -223,8 +262,8 @@ if __name__ == "__main__":
             t = time.monotonic()
             fn()
             print(f"✅ {fn.__name__} ({time.monotonic() - t:.1f} s)")
-        except AssertionError as e:
+        except Exception as e:  # noqa: BLE001 — un délai dépassé est un échec, pas un plantage du banc
             ko += 1
-            print(f"❌ {fn.__name__} : {e}")
+            print(f"❌ {fn.__name__} : {type(e).__name__} {e}")
     print(f"{len(CAS) - ko}/{len(CAS)}")
     sys.exit(1 if ko else 0)

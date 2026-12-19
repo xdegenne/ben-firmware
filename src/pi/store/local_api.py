@@ -415,6 +415,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, payload, status=200, headers=None):
+        # Sous le verrou de calcul, la réponse est MISE DE CÔTÉ et écrite après
+        # sa libération (cf. `_lourde`) : écrire sur la socket peut bloquer.
+        if getattr(self, "_differer", False):
+            self._reponse = (payload, status, headers)
+            return None
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -602,13 +607,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/live":
                 return self._live(qs)
             if path == "/measurements":
-                return self._lourde(path, lambda: self._measurements(qs))
+                return self._lourde(path, qs, lambda: self._measurements(qs))
             if path == "/curve":
-                return self._lourde(path, lambda: self._curve(qs))
+                return self._lourde(path, qs, lambda: self._curve(qs))
             if path == "/chart":
-                return self._lourde(path, lambda: self._chart(qs))
+                return self._lourde(path, qs, lambda: self._chart(qs))
             if path == "/consumption":
-                return self._lourde(path, lambda: self._consumption(qs))
+                return self._lourde(path, qs, lambda: self._consumption(qs))
             if path == "/registers":
                 return self._registers(qs)
             if path == "/lora-link":
@@ -1454,12 +1459,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._send({"error": "superseded",
                            "detail": "une requête plus récente l'a remplacée"}, 409)
 
-    def _lourde(self, path: str, faire):
-        cle = (self.client_address[0], path)
+    def _lourde(self, path: str, qs, faire):
+        # ⭐ La clé : qui, sur quel port, quelle route, QUEL COMPTEUR (revue de
+        #    #65). Sans le compteur, Home Assistant demandant pdl 0 et pdl 1 en
+        #    même temps voyait l'un « remplacé » par l'autre ; sans le port, :8087
+        #    et :8088 se remplaçaient. Ce qui reste partagé : deux clients
+        #    distincts derrière UNE adresse (NAT, routeur de sous-réseau) sur le
+        #    même compteur et la même route — sur le LAN d'un foyer, chaque
+        #    téléphone a la sienne.
+        compteur = ((qs.get("ref") or qs.get("pdl_index") or [""])[0]) if qs else ""
+        cle = (self.client_address[0], self.server.server_address[1], path, compteur)
         with _DERNIERE_VERROU:
             gen = next(_GENERATIONS)
             _DERNIERE[cle] = gen
         self._lourde_cle, self._lourde_gen, self._abandon = cle, gen, None
+        self._reponse = None
         try:
             # Attendre son tour EN REGARDANT : remplacée ou client parti pendant
             # l'attente, on ne prend même pas le verrou.
@@ -1467,18 +1481,32 @@ class Handler(BaseHTTPRequestHandler):
                 motif = self._motif_abandon()
                 if motif:
                     return self._abandonner(path, motif)
+            # 🚨 LE VERROU NE COUVRE QUE LE CALCUL, PAS L'ÉCRITURE (revue de #65).
+            #    `_send` sur la socket peut bloquer : un téléphone qui quitte le
+            #    WiFi en plein transfert d'un /measurements de 1-2 Mo, sans FIN,
+            #    tenait le verrou le temps des retransmissions TCP (~15 min) — et
+            #    TOUTES les routes lourdes, de tous les clients, attendaient.
+            #    Donc la réponse est mise de côté (`_differer`) et écrite APRÈS.
+            self._differer = True
             try:
                 motif = self._motif_abandon()
                 if motif:
-                    return self._abandonner(path, motif)
-                try:
-                    return faire()
-                except sqlite3.OperationalError:
-                    if self._abandon:
-                        return self._abandonner(path, self._abandon)
-                    raise                 # une vraie erreur de base → 503 plus haut
+                    self._abandonner(path, motif)
+                else:
+                    try:
+                        faire()
+                    except sqlite3.OperationalError:
+                        if not self._abandon:
+                            raise         # une vraie erreur de base → 503 plus haut
+                        self._abandonner(path, self._abandon)
             finally:
+                self._differer = False
                 _CALCUL.release()
+            if self._reponse is not None:
+                payload, status, headers = self._reponse
+                self._reponse = None
+                self._send(payload, status, headers)
+            return None
         finally:
             self._lourde_gen = None
             with _DERNIERE_VERROU:
