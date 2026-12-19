@@ -258,6 +258,9 @@ systemctl daemon-reload
 # Annonce mDNS du boîtier (_ben._tcp :8087) → découverte par l'app sur le LAN.
 mkdir -p /etc/avahi/services
 cp "$REPO_PATH/config/avahi/ben.service" /etc/avahi/services/ben.service
+# IPv4 SEULE : sinon Android ne voit pas un boîtier qui a une IPv6 (#62).
+"$REPO_PATH/config/avahi/ipv4-seul.sh" >/dev/null
+systemctl restart avahi-daemon
 echo "[11/13] Systemd units + mDNS service installed"
 
 # --------------------------------------------------------------------------
