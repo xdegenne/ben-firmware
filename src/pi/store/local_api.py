@@ -316,17 +316,28 @@ def _pdl_demande(qs, defaut=None):
        `pdl_index` reste l'adresse INTERNE ; il est encore accepté en paramètre pendant
        la transition, parce que les apps déjà publiées n'envoient que lui.
 
-    ⚠️ Une `ref` inconnue rend 404, pas le compteur 0 : une app dont la `ref` s'est
-       périmée (compteur remplacé, boîtier reprovisionné) doit l'apprendre, et non
-       lire en silence les mesures d'un autre compteur.
+    ⚠️ Une `ref` que ce boîtier n'a JAMAIS portée rend 404, pas le compteur 0 :
+       une app qui la présente (boîtier reprovisionné, mauvais boîtier) doit
+       l'apprendre, et non lire en silence les mesures d'un autre compteur.
+
+    ⓘ Une `ref` d'un compteur REMPLACÉ, elle, répond : ses mesures restent les
+       siennes, simplement anciennes — comme au cloud, qui sert lui aussi
+       l'historique d'un ancien compteur. Dire « ce compteur a été remplacé »
+       est l'écran de ben-docs#5, pas un code d'erreur ici.
     """
     ref = (qs.get("ref") or [""])[0].strip() if qs else ""
     if ref:
         with db.connect(read_only=True) as conn:
             try:
                 r = conn.execute("SELECT pdl_index FROM pdl WHERE ref = ?", (ref,)).fetchone()
-            except sqlite3.OperationalError:
-                r = None                       # base antérieure à la colonne `ref`
+            except sqlite3.OperationalError as e:
+                # ⚠️ SEULE la colonne absente (base antérieure à la `ref`) vaut
+                #    « inconnue ». Une base VERROUILLÉE ou une erreur d'E/S doit
+                #    remonter (→ 503 rejouable) : la changer en 404 dirait à l'app
+                #    que sa `ref` est périmée alors que le compteur est sain.
+                if "no such column" not in str(e):
+                    raise
+                r = None
         if r is None:
             return None, ({"error": "unknown_linky"}, 404)
         return r[0], None

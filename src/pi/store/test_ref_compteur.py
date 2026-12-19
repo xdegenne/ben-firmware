@@ -79,6 +79,56 @@ def pdl_index_reste_accepte_pour_les_apps_publiees():
 
 
 @cas
+def une_base_verrouillee_n_est_pas_une_ref_inconnue():
+    """Revue de #61 : `database is locked` changé en 404 dirait à l'app que sa
+    `ref` est périmée. L'erreur doit REMONTER — `do_GET` en fait un 503."""
+    import sqlite3
+
+    class _Verrou:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a):
+            raise sqlite3.OperationalError("database is locked")
+
+    vrai = db.connect
+    db.connect = lambda *a, **kw: _Verrou()
+    try:
+        try:
+            r = local_api._pdl_demande(qs(ref="ref-A"))
+        except sqlite3.OperationalError:
+            return
+        raise AssertionError(f"base verrouillée rendue comme {r!r}")
+    finally:
+        db.connect = vrai
+
+
+@cas
+def une_base_sans_colonne_ref_rend_une_ref_inconnue():
+    import sqlite3
+
+    class _Ancienne:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a):
+            raise sqlite3.OperationalError("no such column: ref")
+
+    vrai = db.connect
+    db.connect = lambda *a, **kw: _Ancienne()
+    try:
+        assert local_api._pdl_demande(qs(ref="ref-A")) == (None, ({"error": "unknown_linky"}, 404))
+    finally:
+        db.connect = vrai
+
+
+@cas
 def pdls_rend_la_ref_et_null_avant_declaration():
     vrai = base_a_deux_compteurs()
     try:

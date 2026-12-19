@@ -550,11 +550,12 @@ components:
     PdlIndexRequired:
       name: pdl_index
       in: query
-      required: true
+      required: false
       schema: { type: integer }
       description: >-
         PDL ciblé par son index LOCAL — accepté pendant la transition, pour les apps
-        déjà publiées. Obligatoire si `ref` est absent (400 `pdl_index_required`).
+        déjà publiées. **L'un ou l'autre** : `ref` OU `pdl_index` est exigé
+        (400 `pdl_index_required` si aucun des deux) ; `ref` l'emporte.
     Ref:
       name: ref
       in: query
@@ -563,9 +564,9 @@ components:
       description: >-
         ⭐ La façon dont l'app DÉSIGNE un compteur (#34) : la référence rendue par le
         cloud, seul terme commun entre l'app, le boîtier et le cloud — la même que dans
-        `/v1/linkys/{ref}/…`. Prioritaire sur `pdl_index`. **Inconnue → 404
-        `unknown_linky`**, jamais le PDL 0 : une ref périmée (compteur remplacé) doit
-        se voir.
+        `/v1/linkys/{ref}/…`. Prioritaire sur `pdl_index`. **Jamais portée par ce boîtier →
+        404 `unknown_linky`**, jamais le PDL 0. ⓘ La ref d'un compteur REMPLACÉ
+        répond encore, avec ses mesures anciennes — comme au cloud.
     Since:
       name: since
       in: query
