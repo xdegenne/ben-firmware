@@ -72,6 +72,9 @@ import http.client
 import json
 import os
 import sqlite3
+import itertools
+import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -300,6 +303,65 @@ def _rows(conn, sql, params) -> list:
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
+# ── Les routes LOURDES : une à la fois, et jamais pour personne (#63) ─────────
+#
+# 🚨 CE QUI SE PASSAIT. `ThreadingHTTPServer` sert chaque requête dans son fil.
+#    L'app relance une courbe à chaque geste ; elle ignorait (puis, depuis
+#    ben-app#8, annulait) la précédente — mais le boîtier ne voyait RIEN : le fil
+#    poursuivait sa requête SQLite jusqu'au bout. Dix gestes = dix courbes 7 j
+#    de ~17 s calculées EN PARALLÈLE sur le cœur unique du Pi Zero.
+#
+# ⭐ Trois règles, chacune pour un cas que les deux autres ne couvrent pas :
+#    1. UNE SEULE requête lourde calcule à la fois (`_CALCUL`) — les autres
+#       attendent au lieu de se disputer le cœur ; /live, /ping, /health n'y
+#       passent pas et restent vifs.
+#    2. Une requête REMPLACÉE par une plus récente du MÊME client sur la MÊME
+#       route s'arrête — en attente comme en plein calcul. C'est ce qui protège
+#       le boîtier des apps DÉJÀ PUBLIÉES, qui n'annulent rien : sans elle, leurs
+#       dix requêtes passeraient en file, une par une, jusqu'au bout.
+#       La clé est (adresse, route) et pas l'adresse seule : l'app demande
+#       /chart et /consumption en même temps, l'une ne remplace pas l'autre.
+#    3. Un client PARTI (socket fermée) arrête sa requête, via le progress
+#       handler de SQLite — c'est ce qui libère le cœur quand l'app annule.
+#
+# ⓘ Une requête abandonnée est un fonctionnement NORMAL : journal d'une ligne,
+#    pas d'erreur ; 409 `superseded` si le client est encore là pour le lire.
+ROUTES_LOURDES = ("/measurements", "/curve", "/chart", "/consumption")
+# Toutes les N instructions de la VM SQLite, on regarde si la requête doit
+# s'arrêter. Une sonde coûte un `select` à délai nul ; 50 000 instructions
+# durent quelques millisecondes sur un Pi Zero.
+_SONDE_TOUTES = 50_000
+_CALCUL = threading.Lock()
+_DERNIERE: dict = {}          # (adresse, route) → génération la plus récente
+_DERNIERE_VERROU = threading.Lock()
+_GENERATIONS = itertools.count(1)
+
+
+def _client_parti(sock) -> bool:
+    """La socket du client est-elle fermée ? Sans rien consommer, sans attendre.
+
+    Pendant qu'on calcule sa réponse, un client HTTP/1.1 n'envoie RIEN (ni Dio,
+    ni Home Assistant ne pipelinent) : une socket qui devient lisible, c'est une
+    fermeture. En clair on le vérifie (un `recv` d'aperçu rend b"" sur FIN) ; en
+    TLS l'aperçu est interdit (`ValueError`), et les octets d'une alerte
+    close_notify ne sont de toute façon pas b"" — lisible y vaut donc parti,
+    sauf donnée déjà déchiffrée en attente (`pending()`)."""
+    try:
+        lisible, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True                       # socket déjà fermée de notre côté
+    if not lisible:
+        return False
+    if isinstance(sock, ssl.SSLSocket):
+        return not sock.pending()
+    try:
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 def _int(qs, key, default=None):
     try:
         return int(qs[key][0])
@@ -353,6 +415,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, payload, status=200, headers=None):
+        # Sous le verrou de calcul, la réponse est MISE DE CÔTÉ et écrite après
+        # sa libération (cf. `_lourde`) : écrire sur la socket peut bloquer.
+        if getattr(self, "_differer", False):
+            self._reponse = (payload, status, headers)
+            return None
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -540,13 +607,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/live":
                 return self._live(qs)
             if path == "/measurements":
-                return self._measurements(qs)
+                return self._lourde(path, qs, lambda: self._measurements(qs))
             if path == "/curve":
-                return self._curve(qs)
+                return self._lourde(path, qs, lambda: self._curve(qs))
             if path == "/chart":
-                return self._chart(qs)
+                return self._lourde(path, qs, lambda: self._chart(qs))
             if path == "/consumption":
-                return self._consumption(qs)
+                return self._lourde(path, qs, lambda: self._consumption(qs))
             if path == "/registers":
                 return self._registers(qs)
             if path == "/lora-link":
@@ -1357,6 +1424,95 @@ class Handler(BaseHTTPRequestHandler):
             self._send(rows, headers={"X-Ben-Last-Event": ev_id,
                                       "X-Ben-Last-Event-Severity": ev_sev})
 
+    # ── Routes lourdes : cf. ROUTES_LOURDES (#63) ────────────────────────────
+
+    def _motif_abandon(self) -> str | None:
+        cle, gen = getattr(self, "_lourde_cle", None), getattr(self, "_lourde_gen", None)
+        if gen is None:
+            return None                   # appel hors `_lourde` (bancs, routes légères)
+        with _DERNIERE_VERROU:
+            if _DERNIERE.get(cle) != gen:
+                return "remplacée"
+        if _client_parti(self.connection):
+            return "client parti"
+        return None
+
+    def _sonde(self) -> int:
+        """Progress handler SQLite : non nul ⇒ la requête s'interrompt
+        (`OperationalError: interrupted`)."""
+        motif = self._motif_abandon()
+        if motif:
+            self._abandon = motif
+            return 1
+        return 0
+
+    def _connexion_surveillee(self):
+        conn = db.connect(read_only=True)
+        conn.set_progress_handler(self._sonde, _SONDE_TOUTES)
+        return conn
+
+    def _abandonner(self, path: str, motif: str):
+        print(f"{path} abandonnée ({motif}) — {self.client_address[0]}")
+        if motif == "client parti":
+            self.close_connection = True   # personne pour lire une réponse
+            return None
+        return self._send({"error": "superseded",
+                           "detail": "une requête plus récente l'a remplacée"}, 409)
+
+    def _lourde(self, path: str, qs, faire):
+        # ⭐ La clé : qui, sur quel port, quelle route, QUEL COMPTEUR (revue de
+        #    #65). Sans le compteur, Home Assistant demandant pdl 0 et pdl 1 en
+        #    même temps voyait l'un « remplacé » par l'autre ; sans le port, :8087
+        #    et :8088 se remplaçaient. Ce qui reste partagé : deux clients
+        #    distincts derrière UNE adresse (NAT, routeur de sous-réseau) sur le
+        #    même compteur et la même route — sur le LAN d'un foyer, chaque
+        #    téléphone a la sienne.
+        compteur = ((qs.get("ref") or qs.get("pdl_index") or [""])[0]) if qs else ""
+        cle = (self.client_address[0], self.server.server_address[1], path, compteur)
+        with _DERNIERE_VERROU:
+            gen = next(_GENERATIONS)
+            _DERNIERE[cle] = gen
+        self._lourde_cle, self._lourde_gen, self._abandon = cle, gen, None
+        self._reponse = None
+        try:
+            # Attendre son tour EN REGARDANT : remplacée ou client parti pendant
+            # l'attente, on ne prend même pas le verrou.
+            while not _CALCUL.acquire(timeout=0.25):
+                motif = self._motif_abandon()
+                if motif:
+                    return self._abandonner(path, motif)
+            # 🚨 LE VERROU NE COUVRE QUE LE CALCUL, PAS L'ÉCRITURE (revue de #65).
+            #    `_send` sur la socket peut bloquer : un téléphone qui quitte le
+            #    WiFi en plein transfert d'un /measurements de 1-2 Mo, sans FIN,
+            #    tenait le verrou le temps des retransmissions TCP (~15 min) — et
+            #    TOUTES les routes lourdes, de tous les clients, attendaient.
+            #    Donc la réponse est mise de côté (`_differer`) et écrite APRÈS.
+            self._differer = True
+            try:
+                motif = self._motif_abandon()
+                if motif:
+                    self._abandonner(path, motif)
+                else:
+                    try:
+                        faire()
+                    except sqlite3.OperationalError:
+                        if not self._abandon:
+                            raise         # une vraie erreur de base → 503 plus haut
+                        self._abandonner(path, self._abandon)
+            finally:
+                self._differer = False
+                _CALCUL.release()
+            if self._reponse is not None:
+                payload, status, headers = self._reponse
+                self._reponse = None
+                self._send(payload, status, headers)
+            return None
+        finally:
+            self._lourde_gen = None
+            with _DERNIERE_VERROU:
+                if _DERNIERE.get(cle) == gen:
+                    del _DERNIERE[cle]
+
     def _measurements(self, qs):
         pdl, refus = _pdl_demande(qs)
         if refus:
@@ -1365,7 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
         limit = min(_int(qs, "limit", MAX_LIMIT) or MAX_LIMIT, MAX_LIMIT)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             # Degrade-safe : la lecture au fil de l'eau densifie la courbe (~7×).
             # Si la plage contient plus de `limit` points fins, on AGRÈGE à ~limit
             # buckets (min/max/avg) au lieu de tronquer aux plus VIEUX via
@@ -1409,7 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
         buckets = _int(qs, "buckets", DEFAULT_CURVE_BUCKETS) or DEFAULT_CURVE_BUCKETS
         buckets = max(1, min(buckets, MAX_CURVE_BUCKETS))
         bucket_sec = max(1, (until - since) // buckets)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             pts = db.curve_buckets(conn, pdl, since, until, bucket_sec)
         self._send({"pdl_index": pdl, "since": since, "until": until,
                     "bucket_sec": bucket_sec, "count": len(pts), "points": pts})
@@ -1439,7 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
         RAW_MAX_WINDOW_SEC = 86400
         force_raw = (qs.get("raw", ["0"])[0] in ("1", "true")
                      and (until - since) <= RAW_MAX_WINDOW_SEC)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             # Arbitrage : rollup si (pas forcé brut) ET tranche demandée ≥ finesse rollup (2 min)
             # ET la fenêtre est couverte (since ≥ watermark). Sinon → brut (zoom serré, ou zone
             # pas encore backfillée). Même forme de retour dans les 2 cas → l'app ne voit rien.
@@ -1469,7 +1625,7 @@ class Handler(BaseHTTPRequestHandler):
         until = _int(qs, "until", now)
         if until <= since:
             return self._send({"error": "bad_range"}, 400)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             res = db.consumption(conn, pdl, since, until)
         self._send({"pdl_index": pdl, "since": since, "until": until, **res})
 
