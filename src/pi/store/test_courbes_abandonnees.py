@@ -17,6 +17,7 @@ calcul en cours, qu'aucun appel direct de méthode ne montrerait.
 """
 import http.client
 import json
+import os
 import pathlib
 import socket
 import sys
@@ -212,8 +213,11 @@ def un_client_qui_ne_lit_plus_ne_bloque_pas_les_autres():
         port = srv.server_address[1]
         muet = socket.create_connection(("127.0.0.1", port))
         muet.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        # 64 Mo : bien plus que les tampons d'envoi et de réception réunis.
-        muet.sendall(b"GET /curve?pdl_index=0&n=10&taille=67108864 HTTP/1.1\r\nHost: x\r\n\r\n")
+        # Bien plus que les tampons d'envoi et de réception réunis. 64 Mo par
+        # défaut ; `BANC_LEST_OCTETS` le réduit sur un Pi Zero (512 Mo de RAM,
+        # tampons de quelques centaines de Ko), où l'update lance ce banc.
+        lest = int(os.environ.get("BANC_LEST_OCTETS", 64 << 20))
+        muet.sendall(f"GET /curve?pdl_index=0&n=10&taille={lest} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         time.sleep(1.5)                       # le serveur est coincé dans l'écriture
         t0 = time.monotonic()
         statut, corps = get(port, "/consumption?pdl_index=0&n=1000", timeout=10)
