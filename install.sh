@@ -16,7 +16,7 @@ REPO_PATH="/opt/ben/repo"
 # == latest. §8 écrit un device.json CAPABILITIES-based (via caps_for_model) → un device neuf naît
 # directement en capabilities (+ watchdog durci pour un lora). Le parc EXISTANT migre par OTA
 # (0.5.0/0.6.0 → 0.6.1 → 0.7.0). Le chantier ben-ops (workflow opérateur) reste à part.
-INITIAL_TAG="pi-0.13.0"
+INITIAL_TAG="pi-0.15.0"
 # Version écrite dans device.json — DOIT correspondre au tag checkout, sinon
 # l'OTA re-grimpe depuis une version périmée. Dérivée de INITIAL_TAG pour
 # qu'elles ne puissent jamais diverger (ex. pi-0.0.28 → 0.0.28).
@@ -258,6 +258,15 @@ systemctl daemon-reload
 # Annonce mDNS du boîtier (_ben._tcp :8087) → découverte par l'app sur le LAN.
 mkdir -p /etc/avahi/services
 cp "$REPO_PATH/config/avahi/ben.service" /etc/avahi/services/ben.service
+# IPv4 SEULE : sinon Android ne voit pas un boîtier qui a une IPv6 (#62).
+# ⚠️ GARDÉ : le clone est à INITIAL_TAG, et un tag antérieur à ce correctif
+#    n'a pas le script — sans la garde, `set -e` arrêtait le provisioning ICI,
+#    avant le renommage et l'activation des services (revue de #64). Le boîtier
+#    le recevra alors par la transition OTA qui l'apporte.
+if [ -x "$REPO_PATH/config/avahi/ipv4-seul.sh" ]; then
+  "$REPO_PATH/config/avahi/ipv4-seul.sh" >/dev/null
+  systemctl restart avahi-daemon
+fi
 echo "[11/13] Systemd units + mDNS service installed"
 
 # --------------------------------------------------------------------------

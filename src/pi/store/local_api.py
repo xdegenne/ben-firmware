@@ -14,7 +14,7 @@ Endpoints :
       → {"deviceId","model","softwareVersion","db":true,
          "last_tic_ts":<ts dernière trame TIC ou null>,"now":...}
   GET /pdls
-      → [{"pdl_index":0,"adco":"0217...","first_ts":...,"last_ts":...,"points":N}, ...]
+      → [{"pdl_index":0,"ref":"…"|null,"adco":"0217...","first_ts":...,"last_ts":...,"points":N}, ...]
         `adco` identifie le COMPTEUR ("" tant qu'aucun ADCO n'est lié).
   GET /live[?pdl_index=N]
       → dernière mesure (≤ ~30 s) par PDL (ou pour un PDL donné)
@@ -72,6 +72,9 @@ import http.client
 import json
 import os
 import sqlite3
+import itertools
+import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -300,11 +303,110 @@ def _rows(conn, sql, params) -> list:
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
+# ── Les routes LOURDES : une à la fois, et jamais pour personne (#63) ─────────
+#
+# 🚨 CE QUI SE PASSAIT. `ThreadingHTTPServer` sert chaque requête dans son fil.
+#    L'app relance une courbe à chaque geste ; elle ignorait (puis, depuis
+#    ben-app#8, annulait) la précédente — mais le boîtier ne voyait RIEN : le fil
+#    poursuivait sa requête SQLite jusqu'au bout. Dix gestes = dix courbes 7 j
+#    de ~17 s calculées EN PARALLÈLE sur le cœur unique du Pi Zero.
+#
+# ⭐ Trois règles, chacune pour un cas que les deux autres ne couvrent pas :
+#    1. UNE SEULE requête lourde calcule à la fois (`_CALCUL`) — les autres
+#       attendent au lieu de se disputer le cœur ; /live, /ping, /health n'y
+#       passent pas et restent vifs.
+#    2. Une requête REMPLACÉE par une plus récente du MÊME client sur la MÊME
+#       route s'arrête — en attente comme en plein calcul. C'est ce qui protège
+#       le boîtier des apps DÉJÀ PUBLIÉES, qui n'annulent rien : sans elle, leurs
+#       dix requêtes passeraient en file, une par une, jusqu'au bout.
+#       La clé est (adresse, route) et pas l'adresse seule : l'app demande
+#       /chart et /consumption en même temps, l'une ne remplace pas l'autre.
+#    3. Un client PARTI (socket fermée) arrête sa requête, via le progress
+#       handler de SQLite — c'est ce qui libère le cœur quand l'app annule.
+#
+# ⓘ Une requête abandonnée est un fonctionnement NORMAL : journal d'une ligne,
+#    pas d'erreur ; 409 `superseded` si le client est encore là pour le lire.
+ROUTES_LOURDES = ("/measurements", "/curve", "/chart", "/consumption")
+# Toutes les N instructions de la VM SQLite, on regarde si la requête doit
+# s'arrêter. Une sonde coûte un `select` à délai nul ; 50 000 instructions
+# durent quelques millisecondes sur un Pi Zero.
+_SONDE_TOUTES = 50_000
+_CALCUL = threading.Lock()
+_DERNIERE: dict = {}          # (adresse, route) → génération la plus récente
+_DERNIERE_VERROU = threading.Lock()
+_GENERATIONS = itertools.count(1)
+
+
+def _client_parti(sock) -> bool:
+    """La socket du client est-elle fermée ? Sans rien consommer, sans attendre.
+
+    Pendant qu'on calcule sa réponse, un client HTTP/1.1 n'envoie RIEN (ni Dio,
+    ni Home Assistant ne pipelinent) : une socket qui devient lisible, c'est une
+    fermeture. En clair on le vérifie (un `recv` d'aperçu rend b"" sur FIN) ; en
+    TLS l'aperçu est interdit (`ValueError`), et les octets d'une alerte
+    close_notify ne sont de toute façon pas b"" — lisible y vaut donc parti,
+    sauf donnée déjà déchiffrée en attente (`pending()`)."""
+    try:
+        lisible, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True                       # socket déjà fermée de notre côté
+    if not lisible:
+        return False
+    if isinstance(sock, ssl.SSLSocket):
+        return not sock.pending()
+    try:
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 def _int(qs, key, default=None):
     try:
         return int(qs[key][0])
     except (KeyError, ValueError, IndexError):
         return default
+
+
+def _pdl_demande(qs, defaut=None):
+    """Le compteur visé par une requête : `(pdl_index, None)` ou `(None, (corps, statut))`.
+
+    ⭐ `?ref=` est la façon dont l'app DÉSIGNE un compteur (ben-firmware#34) : la `ref`
+       est le seul terme commun entre l'app, le boîtier et le cloud, et l'app pose la
+       même question aux deux — `/curve?ref=X` ici, `/v1/linkys/X/curve` au cloud.
+       `pdl_index` reste l'adresse INTERNE ; il est encore accepté en paramètre pendant
+       la transition, parce que les apps déjà publiées n'envoient que lui.
+
+    ⚠️ Une `ref` que ce boîtier n'a JAMAIS portée rend 404, pas le compteur 0 :
+       une app qui la présente (boîtier reprovisionné, mauvais boîtier) doit
+       l'apprendre, et non lire en silence les mesures d'un autre compteur.
+
+    ⓘ Une `ref` d'un compteur REMPLACÉ, elle, répond : ses mesures restent les
+       siennes, simplement anciennes — comme au cloud, qui sert lui aussi
+       l'historique d'un ancien compteur. Dire « ce compteur a été remplacé »
+       est l'écran de ben-docs#5, pas un code d'erreur ici.
+    """
+    ref = (qs.get("ref") or [""])[0].strip() if qs else ""
+    if ref:
+        with db.connect(read_only=True) as conn:
+            try:
+                r = conn.execute("SELECT pdl_index FROM pdl WHERE ref = ?", (ref,)).fetchone()
+            except sqlite3.OperationalError as e:
+                # ⚠️ SEULE la colonne absente (base antérieure à la `ref`) vaut
+                #    « inconnue ». Une base VERROUILLÉE ou une erreur d'E/S doit
+                #    remonter (→ 503 rejouable) : la changer en 404 dirait à l'app
+                #    que sa `ref` est périmée alors que le compteur est sain.
+                if "no such column" not in str(e):
+                    raise
+                r = None
+        if r is None:
+            return None, ({"error": "unknown_linky"}, 404)
+        return r[0], None
+    pdl = _int(qs, "pdl_index", defaut)
+    if pdl is None:
+        return None, ({"error": "pdl_index_required"}, 400)
+    return pdl, None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -313,6 +415,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, payload, status=200, headers=None):
+        # Sous le verrou de calcul, la réponse est MISE DE CÔTÉ et écrite après
+        # sa libération (cf. `_lourde`) : écrire sur la socket peut bloquer.
+        if getattr(self, "_differer", False):
+            self._reponse = (payload, status, headers)
+            return None
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -500,13 +607,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/live":
                 return self._live(qs)
             if path == "/measurements":
-                return self._measurements(qs)
+                return self._lourde(path, qs, lambda: self._measurements(qs))
             if path == "/curve":
-                return self._curve(qs)
+                return self._lourde(path, qs, lambda: self._curve(qs))
             if path == "/chart":
-                return self._chart(qs)
+                return self._lourde(path, qs, lambda: self._chart(qs))
             if path == "/consumption":
-                return self._consumption(qs)
+                return self._lourde(path, qs, lambda: self._consumption(qs))
             if path == "/registers":
                 return self._registers(qs)
             if path == "/lora-link":
@@ -1200,6 +1307,10 @@ class Handler(BaseHTTPRequestHandler):
                 adcos = {r[0]: r[1] for r in conn.execute("SELECT pdl_index, adco FROM pdl")}
             except sqlite3.OperationalError:
                 pdls, adcos = [], {}          # base antérieure à 0.9.6, lecture seule
+            try:
+                refs = db.known_refs(conn)    # ⭐ la `ref` : ce que l'app garde (#34)
+            except sqlite3.OperationalError:
+                refs = {}                     # base antérieure à la colonne `ref`
             if not pdls:
                 pdls = [r[0] for r in conn.execute("SELECT pdl_index FROM level_profile")]
             if not pdls:
@@ -1218,7 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue                  # PDL déclaré, aucune mesure encore
                 n = conn.execute("SELECT COUNT(*) FROM measurements WHERE pdl_index=?",
                                  (pdl,)).fetchone()[0] if compter else None
-                rows.append({"pdl_index": pdl, "adco": adcos.get(pdl, ""),
+                rows.append({"pdl_index": pdl, "ref": refs.get(pdl), "adco": adcos.get(pdl, ""),
                              "first_ts": mn, "last_ts": mx, "points": n})
         self._send(rows)
 
@@ -1228,9 +1339,9 @@ class Handler(BaseHTTPRequestHandler):
         # AVEUGLE et balaye toute la table. Mesuré sur ben-0001 (3,1 M lignes) :
         # dernier point 114 s sans filtre contre 0,01 s avec.
         # L'app envoie `pdl_index` ; à défaut on prend 0 (tout le parc n'a qu'un PDL).
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            pdl = 0
+        pdl, refus = _pdl_demande(qs, defaut=0)
+        if refus:
+            return self._send(*refus)
         with db.connect(read_only=True) as conn:
             rows = _rows(
                 conn,
@@ -1263,7 +1374,15 @@ class Handler(BaseHTTPRequestHandler):
                 pref = db.get_pref(conn, row["pdl_index"])
                 row["isousc"] = isousc
                 row["pref"] = pref
-                from_isousc = isousc * 230 if isousc else None
+                # 🚨 ISOUSC est PAR PHASE (#50). Un abonnement 20 A sur un triphasé
+                #    autorise 3×20×230 = 13 800 VA, et `maxVa` borne un PAPP qui est
+                #    un TOTAL : sans ce facteur la jauge saturerait au tiers de
+                #    l'abonnement réel. `get_phases` rend 1 par défaut, donc les
+                #    boîtiers monophasés du parc sont strictement inchangés.
+                #    ⓘ PREF n'est PAS concerné : il est déjà un total (kVA).
+                phases = db.get_phases(conn, row["pdl_index"])
+                row["phases"] = phases
+                from_isousc = isousc * 230 * phases if isousc else None
                 from_pref = pref * 1000 if pref else None
                 if mode == "standard":
                     row["maxVa"] = from_pref or from_isousc
@@ -1305,15 +1424,104 @@ class Handler(BaseHTTPRequestHandler):
             self._send(rows, headers={"X-Ben-Last-Event": ev_id,
                                       "X-Ben-Last-Event-Severity": ev_sev})
 
+    # ── Routes lourdes : cf. ROUTES_LOURDES (#63) ────────────────────────────
+
+    def _motif_abandon(self) -> str | None:
+        cle, gen = getattr(self, "_lourde_cle", None), getattr(self, "_lourde_gen", None)
+        if gen is None:
+            return None                   # appel hors `_lourde` (bancs, routes légères)
+        with _DERNIERE_VERROU:
+            if _DERNIERE.get(cle) != gen:
+                return "remplacée"
+        if _client_parti(self.connection):
+            return "client parti"
+        return None
+
+    def _sonde(self) -> int:
+        """Progress handler SQLite : non nul ⇒ la requête s'interrompt
+        (`OperationalError: interrupted`)."""
+        motif = self._motif_abandon()
+        if motif:
+            self._abandon = motif
+            return 1
+        return 0
+
+    def _connexion_surveillee(self):
+        conn = db.connect(read_only=True)
+        conn.set_progress_handler(self._sonde, _SONDE_TOUTES)
+        return conn
+
+    def _abandonner(self, path: str, motif: str):
+        print(f"{path} abandonnée ({motif}) — {self.client_address[0]}")
+        if motif == "client parti":
+            self.close_connection = True   # personne pour lire une réponse
+            return None
+        return self._send({"error": "superseded",
+                           "detail": "une requête plus récente l'a remplacée"}, 409)
+
+    def _lourde(self, path: str, qs, faire):
+        # ⭐ La clé : qui, sur quel port, quelle route, QUEL COMPTEUR (revue de
+        #    #65). Sans le compteur, Home Assistant demandant pdl 0 et pdl 1 en
+        #    même temps voyait l'un « remplacé » par l'autre ; sans le port, :8087
+        #    et :8088 se remplaçaient. Ce qui reste partagé : deux clients
+        #    distincts derrière UNE adresse (NAT, routeur de sous-réseau) sur le
+        #    même compteur et la même route — sur le LAN d'un foyer, chaque
+        #    téléphone a la sienne.
+        compteur = ((qs.get("ref") or qs.get("pdl_index") or [""])[0]) if qs else ""
+        cle = (self.client_address[0], self.server.server_address[1], path, compteur)
+        with _DERNIERE_VERROU:
+            gen = next(_GENERATIONS)
+            _DERNIERE[cle] = gen
+        self._lourde_cle, self._lourde_gen, self._abandon = cle, gen, None
+        self._reponse = None
+        try:
+            # Attendre son tour EN REGARDANT : remplacée ou client parti pendant
+            # l'attente, on ne prend même pas le verrou.
+            while not _CALCUL.acquire(timeout=0.25):
+                motif = self._motif_abandon()
+                if motif:
+                    return self._abandonner(path, motif)
+            # 🚨 LE VERROU NE COUVRE QUE LE CALCUL, PAS L'ÉCRITURE (revue de #65).
+            #    `_send` sur la socket peut bloquer : un téléphone qui quitte le
+            #    WiFi en plein transfert d'un /measurements de 1-2 Mo, sans FIN,
+            #    tenait le verrou le temps des retransmissions TCP (~15 min) — et
+            #    TOUTES les routes lourdes, de tous les clients, attendaient.
+            #    Donc la réponse est mise de côté (`_differer`) et écrite APRÈS.
+            self._differer = True
+            try:
+                motif = self._motif_abandon()
+                if motif:
+                    self._abandonner(path, motif)
+                else:
+                    try:
+                        faire()
+                    except sqlite3.OperationalError:
+                        if not self._abandon:
+                            raise         # une vraie erreur de base → 503 plus haut
+                        self._abandonner(path, self._abandon)
+            finally:
+                self._differer = False
+                _CALCUL.release()
+            if self._reponse is not None:
+                payload, status, headers = self._reponse
+                self._reponse = None
+                self._send(payload, status, headers)
+            return None
+        finally:
+            self._lourde_gen = None
+            with _DERNIERE_VERROU:
+                if _DERNIERE.get(cle) == gen:
+                    del _DERNIERE[cle]
+
     def _measurements(self, qs):
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
         limit = min(_int(qs, "limit", MAX_LIMIT) or MAX_LIMIT, MAX_LIMIT)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             # Degrade-safe : la lecture au fil de l'eau densifie la courbe (~7×).
             # Si la plage contient plus de `limit` points fins, on AGRÈGE à ~limit
             # buckets (min/max/avg) au lieu de tronquer aux plus VIEUX via
@@ -1346,9 +1554,9 @@ class Handler(BaseHTTPRequestHandler):
         pilote la résolution (`buckets` = largeur de son viewport) ; le firmware
         agrège (min/max/avg, pics préservés). Le lissage anti-Hawthorne est
         appliqué PAR L'APP par-dessus (présentation pure, volet D)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1357,7 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
         buckets = _int(qs, "buckets", DEFAULT_CURVE_BUCKETS) or DEFAULT_CURVE_BUCKETS
         buckets = max(1, min(buckets, MAX_CURVE_BUCKETS))
         bucket_sec = max(1, (until - since) // buckets)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             pts = db.curve_buckets(conn, pdl, since, until, bucket_sec)
         self._send({"pdl_index": pdl, "since": since, "until": until,
                     "bucket_sec": bucket_sec, "count": len(pts), "points": pts})
@@ -1371,9 +1579,9 @@ class Handler(BaseHTTPRequestHandler):
         (un scan brut sur 7j/30j écroulerait le Pi — c'est justement ce que le rollup évite).
         Au-delà, `raw` est silencieusement ignoré (arbitrage normal → rollup) ; l'app le voit
         via `source` ≠ `raw`. Cf. docs/rollup-par-index.md §5/§6."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
@@ -1387,7 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
         RAW_MAX_WINDOW_SEC = 86400
         force_raw = (qs.get("raw", ["0"])[0] in ("1", "true")
                      and (until - since) <= RAW_MAX_WINDOW_SEC)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             # Arbitrage : rollup si (pas forcé brut) ET tranche demandée ≥ finesse rollup (2 min)
             # ET la fenêtre est couverte (since ≥ watermark). Sinon → brut (zoom serré, ou zone
             # pas encore backfillée). Même forme de retour dans les 2 cas → l'app ne voit rien.
@@ -1409,24 +1617,24 @@ class Handler(BaseHTTPRequestHandler):
         """Conso par registre sur [since, until] — carry-forward server-side
         (cf. db.consumption). Contrat commun Pi/cloud ; l'app appelle en débounce
         au repos du pan/zoom et applique le prix (Σ wh × prix)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         until = _int(qs, "until", now)
         if until <= since:
             return self._send({"error": "bad_range"}, 400)
-        with db.connect(read_only=True) as conn:
+        with self._connexion_surveillee() as conn:
             res = db.consumption(conn, pdl, since, until)
         self._send({"pdl_index": pdl, "since": since, "until": until, **res})
 
     def _registers(self, qs):
         """Registres tarifaires d'un PDL (libellé résolu server-side + dernier index).
         Sert la carte réglages de l'app — un registre par tarif (Base / HC / HP…)."""
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         with db.connect(read_only=True) as conn:
             regs = db.registers(conn, pdl)
             contract = db.get_ngtf(conn, pdl)   # NGTF = le contrat (calendrier fournisseur)
@@ -1445,9 +1653,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(db.get_events(conn, limit=limit, since_ts=since))
 
     def _lora_link(self, qs):
-        pdl = _int(qs, "pdl_index")
-        if pdl is None:
-            return self._send({"error": "pdl_index_required"}, 400)
+        pdl, refus = _pdl_demande(qs)
+        if refus:
+            return self._send(*refus)
         now = int(time.time())
         since = _int(qs, "since", now - DEFAULT_WINDOW_SEC)
         limit = min(_int(qs, "limit", MAX_LIMIT) or MAX_LIMIT, MAX_LIMIT)
