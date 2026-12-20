@@ -34,6 +34,7 @@ import db  # noqa: E402
 # Décodeur courbe v0x05 (module pur, même dossier — testable hors device).
 import curve_codec  # noqa: E402,F401
 import frame_codec  # noqa: E402
+import index_filtre  # noqa: E402 — filtre d'index AVANT écriture (#59)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -206,6 +207,11 @@ def load_state() -> dict:
         "adco":            raw.get("adco", ""),
         "last_frame_time": raw.get("last_frame_time", 0),
         "silence_restart_count": int(raw.get("silence_restart_count", 0)),
+        # #59 — valeurs d'index ACCEPTÉES par le filtre, `{registre: [valeur, ts]}`,
+        # et le registre du dernier lot REÇU. Distinct de `indexes`, que le garde
+        # historique met à jour sans condition.
+        "index_acceptes":  raw.get("index_acceptes", {}),
+        "dernier_registre": raw.get("dernier_registre"),
     }
 
 def save_state(state: dict) -> None:
@@ -423,6 +429,8 @@ def on_recv_boot(decoded, rssi, snr, pdl_index, sender_addr) -> None:
     if adco and adco != state.get("adco", ""):
         log.info(f"BOOT pdl_index={pdl_index} ADCO={adco} — NOUVEAU PDL, reset state")
         state["indexes"] = {}
+        state["index_acceptes"] = {}     # #59 : le casier du filtre est PAR COMPTEUR
+        state["dernier_registre"] = None
         state["last_boot_seq"] = None
         state["last_active_id"] = None
         state["adco"] = adco
@@ -627,6 +635,29 @@ def on_recv_curve(decoded, rssi, snr, pdl_index, now, time_since_prev) -> None:
         except Exception as e:
             log.warning(f"store: record_tariff_label échoué: {e}")
 
+    # ═══ FILTRE D'INDEX AVANT ÉCRITURE (#59) ════════════════════════════════════
+    #
+    # 🚨 Jugé ICI, avant `record_measurements_batch` : le garde historique plus bas
+    #    passe après l'écriture, ne voit que les reculs, et accusait le lot JUSTE qui
+    #    suit le lot empoisonné. Rejetée, la valeur n'est PAS écrite (vide, pas faux) ;
+    #    le registre (`_index_id`) et la courbe, eux, sont justes et restent écrits.
+    #    ⓘ Un index absent est déjà un état prévu partout : c'est celui des
+    #      `index_value=0` normalisés en NULL (INDEX0), que rollup et cloud gèrent.
+    # ⚠️ Pour la clé de registre, voir le long commentaire du garde historique.
+    reg_key = f"s{index_id}" if src_standard else active_name
+    motif_rejet = None
+    if index_value:                    # 0 = déjà traité comme absent (INDEX0)
+        motif_rejet = index_filtre.juger(state["index_acceptes"], reg_key, index_value,
+                                         ts_list[0], state.get("dernier_registre"))
+        if motif_rejet:
+            log.warning(f"INDEX REJETÉ registre {reg_key} batch_seq={batch_seq} "
+                        f"pdl_index={pdl_index} : {motif_rejet} — courbe gardée, "
+                        f"index non écrit")
+        else:
+            index_filtre.retenir(state["index_acceptes"], reg_key, index_value, ts_list[0])
+    state["dernier_registre"] = reg_key
+    index_ecrit = None if motif_rejet else index_value
+
     # Stockage : un row par échantillon. L'index actif est CONSTANT sur le batch (l'Arduino
     # coupe au changement d'index) → estampillé sur CHAQUE row (curve_buckets JOIN ts_max →
     # jamais d'index NULL). Colonnes GÉNÉRIQUES (_src_standard/_index_id/_index_value) +
@@ -639,12 +670,12 @@ def on_recv_curve(decoded, rssi, snr, pdl_index, now, time_since_prev) -> None:
                     "PAPP": papp[i],                       # net signé en standard (− = injection)
                     "_src_standard": 1 if src_standard else 0,
                     "_index_id": index_id,
-                    "_index_value": index_value,
+                    "_index_value": index_ecrit,
                 }
                 if iinst is not None and i < len(iinst):   # 2e courbe IINST (histo) — décodée mais
                     labels["IINST"] = iinst[i]              #   PAS stockée avant ce fix → colonne iinst NULL
-                if active_name is not None:                # double-écriture histo
-                    labels[active_name] = index_value
+                if active_name is not None and index_ecrit is not None:   # double-écriture histo
+                    labels[active_name] = index_ecrit
                 if inject_total is not None:
                     labels["_inject_total"] = inject_total
                 if meter_ts_list is not None:
@@ -677,18 +708,23 @@ def on_recv_curve(decoded, rssi, snr, pdl_index, now, time_since_prev) -> None:
     # un identifiant préfixé, qui évite au passage la collision avec l'ère historique du même
     # boîtier (ben-0001 est passé de histo à standard : son BASE et son registre standard n°1
     # ne sont pas le même compteur physique).
-    reg_key = f"s{index_id}" if src_standard else active_name
+    #
+    # ⭐ #59 : il ne voit plus un lot REJETÉ par le filtre — sinon il se recalerait sur
+    #   la valeur empoisonnée et accuserait, au lot suivant, la valeur JUSTE.
     prev_value = state["indexes"].get(reg_key, 0)
-    if index_value < prev_value:
+    if motif_rejet:
+        blink_rgb(30, 15, 0, 0.3, bypass=True)  # orange — index rejeté avant écriture
+    elif index_value < prev_value:
         log.warning(f"registre {reg_key} en décroissance : {index_value} < {prev_value}")
         blink_rgb(30, 15, 0, 0.3, bypass=True)  # orange — décroissance
     else:
         blink_rgb(0, 5, 0, 0.05)               # vert court — batch valide
-    # Mise à jour INCONDITIONNELLE. La laisser dans le `else` verrouillait l'avertissement à
+    # Mise à jour INCONDITIONNELLE (hors lot rejeté par #59). La laisser dans le `else` verrouillait l'avertissement à
     # vie : le casier n'étant jamais rafraîchi, l'alerte repartait à chaque trame — constaté
     # des heures durant le 14/08. Un garde-fou qui hurle en continu n'est plus lu. Il SIGNALE
     # l'anomalie une fois ; la vraie défense contre un compteur étranger est le garde ADCO.
-    state["indexes"][reg_key] = int(index_value)
+    if not motif_rejet:
+        state["indexes"][reg_key] = int(index_value)
 
     state["last_active_id"] = int(index_id)
     state["last_batch_seq"] = int(batch_seq)
