@@ -212,6 +212,8 @@ def load_state() -> dict:
         # historique met à jour sans condition.
         "index_acceptes":  raw.get("index_acceptes", {}),
         "dernier_registre": raw.get("dernier_registre"),
+        # Candidats au réancrage `{registre: [valeur, ts, n]}` (revue de #68).
+        "index_candidats": raw.get("index_candidats", {}),
     }
 
 def save_state(state: dict) -> None:
@@ -431,6 +433,7 @@ def on_recv_boot(decoded, rssi, snr, pdl_index, sender_addr) -> None:
         state["indexes"] = {}
         state["index_acceptes"] = {}     # #59 : le casier du filtre est PAR COMPTEUR
         state["dernier_registre"] = None
+        state["index_candidats"] = {}
         state["last_boot_seq"] = None
         state["last_active_id"] = None
         state["adco"] = adco
@@ -646,15 +649,20 @@ def on_recv_curve(decoded, rssi, snr, pdl_index, now, time_since_prev) -> None:
     # ⚠️ Pour la clé de registre, voir le long commentaire du garde historique.
     reg_key = f"s{index_id}" if src_standard else active_name
     motif_rejet = None
+    # 🚨 L'HEURE COMPTEUR quand elle existe (standard, horodate valide) : celle du Pi
+    #    n'a pas de RTC et peut revenir en arrière après une coupure (revue de #68).
+    ts_juge = meter_ts_list[0] if meter_ts_list and meter_ts_list[0] else ts_list[0]
     if index_value:                    # 0 = déjà traité comme absent (INDEX0)
-        motif_rejet = index_filtre.juger(state["index_acceptes"], reg_key, index_value,
-                                         ts_list[0], state.get("dernier_registre"))
+        motif_rejet, reancrage = index_filtre.decider(
+            state["index_acceptes"], state.setdefault("index_candidats", {}),
+            reg_key, index_value, ts_juge, state.get("dernier_registre"))
         if motif_rejet:
             log.warning(f"INDEX REJETÉ registre {reg_key} batch_seq={batch_seq} "
                         f"pdl_index={pdl_index} : {motif_rejet} — courbe gardée, "
                         f"index non écrit")
-        else:
-            index_filtre.retenir(state["index_acceptes"], reg_key, index_value, ts_list[0])
+        if reancrage:
+            log.warning(f"INDEX RÉANCRÉ registre {reg_key} batch_seq={batch_seq} "
+                        f"pdl_index={pdl_index} : {reancrage}")
     state["dernier_registre"] = reg_key
     index_ecrit = None if motif_rejet else index_value
 
