@@ -26,7 +26,7 @@
 </head>
 <body>
   <h1>Politique de confidentialité — BEN</h1>
-  <p class="updated">Dernière mise à jour : 28 juin 2026</p>
+  <p class="updated">Dernière mise à jour : 21 décembre 2026</p>
 
   <div class="note">
     <strong>Version de test (bêta).</strong> BEN est actuellement proposé dans le cadre
@@ -45,8 +45,9 @@
   <div class="note">
     <strong>Principe fondateur :</strong> votre identifiant de compteur (PDL) et vos
     données de consommation ne sont <strong>jamais transmis en clair</strong>. Lorsqu'elles
-    sont transmises à nos services, elles sont <strong>chiffrées et anonymisées</strong>
-    (votre identité est dissociée de vos mesures de consommation) et
+    sont transmises à nos services, elles sont <strong>chiffrées</strong> pendant le
+    transport, <strong>pseudonymisées</strong> (vos mesures sont rangées sous une référence
+    aléatoire, sans votre nom ni votre adresse ; votre PDL est conservé chiffré) et
     <strong>hébergées en France</strong> (Scaleway, Paris) — jamais hors de France, jamais
     soumises au CLOUD Act américain.
   </div>
@@ -69,22 +70,29 @@
     <li>
       <strong>Inventaire des boîtiers.</strong> Pour assurer le suivi et les mises à
       jour du parc, nous enregistrons des informations <em>techniques</em> sur votre
-      boîtier (identifiant matériel du boîtier, modèle, version du firmware) et le lien
-      entre votre compte et votre/vos boîtier(s). Ces informations ne contiennent
-      <strong>aucune donnée de consommation ni aucun PDL</strong>.
+      boîtier (identifiant du boîtier, modèle, version du firmware, état de santé) et le
+      lien entre votre compte et votre/vos boîtier(s), avec le rôle de chacun
+      (propriétaire ou membre).
     </li>
     <li>
-      <strong>Données de consommation électrique.</strong> Dans la version actuelle de
-      l'application, elles sont traitées <strong>localement</strong> (sur le boîtier et sur
-      votre téléphone) et ne sont pas collectées par nos serveurs. Le Service a vocation à
-      évoluer : à terme, ces données de consommation pourront être
-      <strong>centralisées</strong> sur nos serveurs (hébergés en France, Scaleway Paris)
-      afin de réaliser des analyses et de mettre au point des algorithmes de détection (par
-      exemple la reconnaissance d'appareils à partir de la courbe de consommation). Dans ce
-      cadre, les données sont <strong>stockées de manière sécurisée</strong> et traitées de
-      sorte qu'<strong>aucun lien ne puisse être établi avec l'adresse postale des
-      utilisateurs</strong>. Vous en serez informé et, le cas échéant, votre consentement
-      sera recueilli conformément à la réglementation applicable.
+      <strong>Données de consommation électrique.</strong> Votre boîtier transmet à nos
+      serveurs, hébergés en France (Scaleway, Paris), les mesures relevées sur votre
+      compteur : index d'énergie, puissance, période tarifaire et informations de contrat
+      du compteur. Elles sont <strong>pseudonymisées</strong> : rangées sous une référence
+      aléatoire, sans votre nom ni votre adresse postale. Votre identifiant de compteur
+      (PDL) est conservé <strong>chiffré</strong>. Le lien entre votre compte et ces mesures
+      sert uniquement à vous les montrer, à vous et aux personnes avec qui vous partagez
+      votre boîtier.
+    </li>
+    <li>
+      <strong>Informations techniques de l'application.</strong> L'application nous
+      transmet de temps en temps un rapport technique : un identifiant d'installation
+      tiré au hasard (ce n'est pas un identifiant de votre téléphone), la version de
+      l'application et sa provenance (Play Store, App Store), le modèle et la version du
+      système de votre téléphone, sa langue, et pour chacun de vos boîtiers l'état de la
+      liaison (chiffrée, joignable ou non) et la façon dont il a été ajouté. Ce rapport ne
+      contient <strong>ni votre consommation, ni votre adresse, ni votre position</strong>,
+      ni le nom que vous avez donné à votre téléphone ou à vos boîtiers.
     </li>
   </ul>
   <p>
@@ -98,10 +106,16 @@
     <li>Associer vos boîtiers à votre compte et permettre leur configuration.</li>
     <li>Maintenir un inventaire technique du parc pour assurer les mises à jour logicielles.</li>
     <li>
-      À terme, après information et, le cas échéant, recueil de votre consentement :
-      analyser des données de consommation et améliorer nos algorithmes de détection
-      d'appareils. Ces données sont alors stockées de manière sécurisée et dissociées de
-      toute adresse postale.
+      Vous afficher l'historique de votre consommation, y compris loin de chez vous.
+    </li>
+    <li>
+      Analyser les données de consommation et améliorer nos algorithmes, par exemple la
+      reconnaissance d'appareils à partir de la courbe de consommation. Ces analyses
+      portent sur les données pseudonymisées, dissociées de toute adresse postale.
+    </li>
+    <li>
+      Comprendre comment l'application est utilisée et diagnostiquer les problèmes de
+      liaison avec les boîtiers (rapport technique de l'application).
     </li>
   </ul>
 
@@ -121,17 +135,20 @@
 
   <h2>5. Sous-traitants et hébergement</h2>
   <p>
-    L'authentification et l'inventaire technique des boîtiers s'appuient sur les services
-    <strong>Firebase</strong> (Google). Le futur backend de BEN, lorsqu'il traitera des
-    données personnelles, sera hébergé en France (Scaleway, Paris), conformément à notre
-    engagement de souveraineté des données.
+    L'authentification s'appuie sur <strong>Firebase Authentication</strong> (Google).
+    Toutes les autres données — inventaire des boîtiers, mesures de consommation,
+    informations techniques de l'application — sont hébergées en France chez
+    <strong>Scaleway</strong> (Paris), conformément à notre engagement de souveraineté
+    des données.
   </p>
 
   <h2>6. Durée de conservation</h2>
   <p>
-    Les données de compte sont conservées tant que votre compte existe. Vous pouvez
-    demander la suppression de votre compte et des données associées à tout moment (voir
-    ci-dessous).
+    Les données de compte sont conservées tant que votre compte existe. Les mesures de
+    consommation sont conservées pour constituer votre historique, sans limite de durée
+    fixée à ce jour. Le rapport technique de l'application est remplacé à chaque envoi :
+    seul le dernier est gardé. Vous pouvez demander la suppression de votre compte et des
+    données associées, mesures comprises, à tout moment (voir ci-dessous).
   </p>
 
   <h2>7. Vos droits</h2>
