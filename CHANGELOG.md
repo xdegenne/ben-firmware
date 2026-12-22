@@ -18,6 +18,23 @@ Deux pistes indépendantes :
 
 ## Pi (récepteur / façade radio)
 
+### [0.17.0] — 2026-12-22
+
+**Un index impossible pour son registre n'est plus écrit.**
+Release [`#72`](https://github.com/xdegenne/ben-firmware/issues/72).
+
+- **[`#59`](https://github.com/xdegenne/ben-firmware/issues/59)** — à une bascule de tarif en
+  standard, l'émetteur peut reporter la valeur de l'ancien registre sous le numéro du nouveau.
+  Mesuré : un registre à ~2 kWh écrit à ~15,6 MWh, et des consommations fausses d'autant. Le
+  récepteur juge désormais l'index **avant** de l'écrire : rejeté, il reste vide, et la courbe
+  du lot est gardée. Trois lots concordants suffisent à réancrer un registre retenu trop haut.
+
+Boîtiers radio seulement : `ben-telemetry` redémarre, une trame peut être perdue à ce moment-là.
+Sur un boîtier filaire, rien ne redémarre.
+
+⚠️ Les index faux **déjà enregistrés** ne sont pas réparés, et la cause reste dans l'émetteur
+([`#60`](https://github.com/xdegenne/ben-firmware/issues/60), reflash manuel).
+
 ### [0.16.0] — 2026-12-20
 
 **L'API locale parle `ref`, n'empile plus les courbes, et le boîtier n'annonce que son IPv4.**
